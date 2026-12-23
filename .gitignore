@@ -1,0 +1,5 @@
+build/
+deps/
+*.keystore
+__pycache__/
+*.pyc
