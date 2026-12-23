@@ -13,6 +13,7 @@
 #include "il2cpp_helpers.h"
 #include "hook_manager.h"
 #include "menu_state.h"
+#include "unity_types.h"
 
 // Forward declarations
 void initHooks();
@@ -24,7 +25,7 @@ Il2CppAPI g_il2cpp;
 HookManager g_hooks;
 MenuState g_menu;
 
-static bool g_initialized = false;
+bool g_initialized = false;
 static pthread_t g_mainThread;
 
 // Wait for libil2cpp.so to be loaded and initialized

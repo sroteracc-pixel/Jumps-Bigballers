@@ -12,6 +12,12 @@
 #include <vector>
 #include <cstring>
 
+// From main.cpp
+extern bool g_initialized;
+extern Il2CppAPI g_il2cpp;
+extern HookManager g_hooks;
+extern MenuState g_menu;
+
 // ---- Cached class/method pointers (resolved at init) ----
 static Il2CppClass* kHandManager = nullptr;
 static Il2CppClass* kHeightController = nullptr;

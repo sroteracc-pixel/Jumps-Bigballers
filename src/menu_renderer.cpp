@@ -13,6 +13,9 @@
 #include <string>
 #include <algorithm>
 
+// From main.cpp
+extern MenuState g_menu;
+
 // Forward declarations from hooks.cpp
 void enumeratePlayers();
 void teleportToPlayer(void* targetPlayer);
@@ -632,7 +635,7 @@ void menuUpdateLoop() {
     // In VR, this reads from XR input (OVRInput or XR.InputDevice)
     // Simplified: toggle with a cooldown
     static float lastToggle = 0;
-    float now = getTime();
+    float now = (float)ImGui::GetTime();
 
     // The actual B button check happens via the XR input hook
     // For now, the menu state is controlled by g_menu.isOpen
