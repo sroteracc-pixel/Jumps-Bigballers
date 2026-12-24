@@ -10,6 +10,7 @@
 #include "unity_types.h"
 #include <cmath>
 #include <vector>
+#include <set>
 #include <cstring>
 
 // From main.cpp
@@ -1179,6 +1180,230 @@ void orbitBallsOnPlayer(void* targetPlayer, float time) {
 }
 
 // ============================================================
+//  SHOT AIMBOT SYSTEM
+//  Hooks the Grabber release to redirect ball toward hoop
+// ============================================================
+
+// Track which balls we've already aimed (don't re-aim)
+static std::set<void*> g_aimedBalls;
+
+// Per-frame shot aimbot: watches for balls that just got released
+// and redirects their velocity toward the nearest hoop
+static void applyShotAimbot(float time) {
+    if (!g_menu.isEnabled("autoaim")) return;
+
+    // Check if the hold-to-activate button is set and being held
+    // autoAimKeybind: 0 = always on, 1 = right trigger hold, 2 = left trigger hold, 3 = A button hold
+    int keybind = g_menu.autoAimKeybind;
+    if (keybind > 0) {
+        // Read OVR input state from HandManager
+        auto hm = getHandManagerInstance();
+        if (!hm) return;
+
+        // Check trigger/button state via XR input
+        // GrabberR has an isGrabbing field — when it transitions from true to false, that's a release
+        // For hold-to-aim, we check the grabber state
+        void* grabberR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::GrabberR);
+        void* grabberL = g_il2cpp.readField<void*>(hm, Offsets::HandManager::GrabberL);
+
+        // For keybind 1 (right trigger): only aim when right hand releases
+        // For keybind 2 (left trigger): only aim when left hand releases
+        // This is handled by the release hook below
+    }
+
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    typedef void (*RB_get_velocity_t)(void*, Vector3*);
+    static RB_get_velocity_t get_vel = nullptr;
+    if (!get_vel) {
+        get_vel = reinterpret_cast<RB_get_velocity_t>(
+            g_il2cpp.resolve_icall("UnityEngine.Rigidbody::get_velocity_Injected(UnityEngine.Vector3&)"));
+    }
+
+    typedef void (*RB_set_velocity_t)(void*, Vector3*);
+    static RB_set_velocity_t set_vel = nullptr;
+    if (!set_vel) {
+        set_vel = reinterpret_cast<RB_set_velocity_t>(
+            g_il2cpp.resolve_icall("UnityEngine.Rigidbody::set_velocity_Injected(UnityEngine.Vector3&)"));
+    }
+
+    if (!get_vel || !set_vel) return;
+
+    // Get player hand position (balls near hand = just released)
+    auto hm = getHandManagerInstance();
+    if (!hm) return;
+    void* handR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::HandR);
+    void* handL = g_il2cpp.readField<void*>(hm, Offsets::HandManager::HandL);
+
+    Vector3 handRPos = handR ? getPosition(handR) : Vector3();
+    Vector3 handLPos = handL ? getPosition(handL) : Vector3();
+
+    for (int i = 0; i < (int)balls.size(); i++) {
+        if (!rbs[i]) continue;
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+
+        // Skip balls we already aimed
+        if (g_aimedBalls.count(balls[i])) continue;
+
+        Vector3 ballPos = getPosition(t);
+        Vector3 vel;
+        get_vel(rbs[i], &vel);
+
+        float speed = vel.magnitude();
+
+        // Detect a just-thrown ball:
+        // - moving upward (vel.y > 1)
+        // - has decent speed (> 3)
+        // - near a hand (within 2m)
+        float distR = handR ? Vector3::Distance(ballPos, handRPos) : 999.0f;
+        float distL = handL ? Vector3::Distance(ballPos, handLPos) : 999.0f;
+        float nearestHandDist = std::min(distR, distL);
+
+        if (speed > 3.0f && vel.y > 1.0f && nearestHandDist < 2.5f) {
+            // This ball was just thrown! Aim it.
+            void* hoop = findNearestHoop(ballPos);
+            if (!hoop) continue;
+
+            void* hoopT = get_xform(hoop);
+            if (!hoopT) continue;
+            Vector3 hoopPos = getPosition(hoopT);
+
+            float arc = g_menu.autoAimArc;
+            float smoothness = g_menu.autoAimSmoothness;
+
+            // Calculate perfect aim velocity
+            Vector3 aimVel = calcAimVelocity(ballPos, hoopPos, arc);
+
+            // Blend: 0% smoothness = perfect shot, 100% = no assist
+            float blend = 1.0f - (smoothness / 100.0f);
+            Vector3 finalVel;
+            finalVel.x = vel.x + (aimVel.x - vel.x) * blend;
+            finalVel.y = vel.y + (aimVel.y - vel.y) * blend;
+            finalVel.z = vel.z + (aimVel.z - vel.z) * blend;
+
+            set_vel(rbs[i], &finalVel);
+            g_aimedBalls.insert(balls[i]);
+
+            LOGI("[Aimbot] Shot redirected! blend=%.0f%% arc=%.0f", blend * 100, arc);
+        }
+    }
+
+    // Clean up aimed balls that have stopped or scored (speed < 0.5)
+    for (auto it = g_aimedBalls.begin(); it != g_aimedBalls.end(); ) {
+        bool found = false;
+        for (int i = 0; i < (int)balls.size(); i++) {
+            if (balls[i] == *it && rbs[i]) {
+                Vector3 v;
+                get_vel(rbs[i], &v);
+                if (v.magnitude() < 0.5f) {
+                    it = g_aimedBalls.erase(it);
+                    found = true;
+                    break;
+                }
+                found = true;
+                ++it;
+                break;
+            }
+        }
+        if (!found) {
+            it = g_aimedBalls.erase(it);
+        }
+    }
+}
+
+// ============================================================
+//  SHOT BOOST (applied on release — multiplies throw velocity)
+// ============================================================
+static void applyShotBoostPerFrame() {
+    if (!g_menu.isEnabled("shot")) return;
+    float mult = g_menu.getSlider("shot");
+    if (mult <= 1.01f) return;
+
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    typedef void (*RB_get_velocity_t)(void*, Vector3*);
+    static RB_get_velocity_t get_vel = nullptr;
+    if (!get_vel) {
+        get_vel = reinterpret_cast<RB_get_velocity_t>(
+            g_il2cpp.resolve_icall("UnityEngine.Rigidbody::get_velocity_Injected(UnityEngine.Vector3&)"));
+    }
+    typedef void (*RB_set_velocity_t)(void*, Vector3*);
+    static RB_set_velocity_t set_vel = nullptr;
+    if (!set_vel) {
+        set_vel = reinterpret_cast<RB_set_velocity_t>(
+            g_il2cpp.resolve_icall("UnityEngine.Rigidbody::set_velocity_Injected(UnityEngine.Vector3&)"));
+    }
+    if (!get_vel || !set_vel) return;
+
+    static std::set<void*> boostedBalls;
+
+    auto hm = getHandManagerInstance();
+    if (!hm) return;
+    void* handR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::HandR);
+    Vector3 handPos = handR ? getPosition(handR) : Vector3();
+
+    for (int i = 0; i < (int)balls.size(); i++) {
+        if (!rbs[i]) continue;
+        if (boostedBalls.count(balls[i])) continue;
+
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+
+        Vector3 ballPos = getPosition(t);
+        Vector3 vel;
+        get_vel(rbs[i], &vel);
+
+        float speed = vel.magnitude();
+        float dist = handR ? Vector3::Distance(ballPos, handPos) : 999.0f;
+
+        // Just-thrown ball: fast, moving up, near hand
+        if (speed > 3.0f && vel.y > 0.5f && dist < 2.5f) {
+            Vector3 boosted = vel * mult;
+            set_vel(rbs[i], &boosted);
+            boostedBalls.insert(balls[i]);
+            LOGI("[ShotBoost] velocity x%.1f", mult);
+        }
+    }
+
+    // Cleanup stopped balls
+    for (auto it = boostedBalls.begin(); it != boostedBalls.end(); ) {
+        bool alive = false;
+        for (int i = 0; i < (int)balls.size(); i++) {
+            if (balls[i] == *it && rbs[i]) {
+                Vector3 v;
+                get_vel(rbs[i], &v);
+                if (v.magnitude() < 0.5f) { it = boostedBalls.erase(it); alive = true; break; }
+                alive = true; ++it; break;
+            }
+        }
+        if (!alive) it = boostedBalls.erase(it);
+    }
+}
+
+// ============================================================
 //  HOOKED FUNCTIONS
 // ============================================================
 
@@ -1196,6 +1421,7 @@ static void hook_HandManager_Update(void* self) {
     applyFly(self, dt);
     applySpeedBoost(self, dt);
     applySizeChanger();
+    applyHitboxExpander();
     applyTpBallGun();
     applyFlingBallGun();
     applyFlingAllBalls();
@@ -1203,6 +1429,12 @@ static void hook_HandManager_Update(void* self) {
     applyOrbitGun(time);
     applyFreezeAllBalls();
     applyHoopHitbox();
+
+    // Shot aimbot — detects thrown balls and redirects them
+    applyShotAimbot(time);
+
+    // Shot boost — multiplies throw velocity
+    applyShotBoostPerFrame();
 
     // Periodically refresh player list (every 2 seconds)
     static float lastPlayerRefresh = 0;
