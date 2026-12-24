@@ -200,8 +200,32 @@ static void applyFly(void* handManager, float dt) {
 // ============================================================
 static void applySpeedBoost(void* handManager, float dt) {
     if (!g_menu.isEnabled("speed")) return;
-    // Speed boost modifies the CharacterController move speed
-    // Applied by scaling the movement vector in the height controller update
+    float mult = g_menu.getSlider("speed");
+
+    auto hc = getHeightControllerInstance();
+    if (!hc) return;
+
+    // Get CharacterController and modify its velocity
+    void* cc = g_il2cpp.readField<void*>(hc, Offsets::HeightController::_characterController);
+    if (!cc) return;
+
+    // Read the CharacterController.velocity via icall
+    typedef void (*CC_Move_t)(void*, Vector3*);
+    static CC_Move_t cc_move = nullptr;
+    if (!cc_move) {
+        cc_move = reinterpret_cast<CC_Move_t>(
+            g_il2cpp.resolve_icall("UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)"));
+    }
+    if (!cc_move) return;
+
+    // Get head forward direction and boost movement
+    auto headTransform = getHeadTransform();
+    if (!headTransform) return;
+
+    Vector3 fwd = getForward(headTransform);
+    // Apply extra movement in head direction scaled by multiplier
+    Vector3 boost = fwd * ((mult - 1.0f) * dt * 3.0f);
+    cc_move(cc, &boost);
 }
 
 // ============================================================
@@ -209,7 +233,41 @@ static void applySpeedBoost(void* handManager, float dt) {
 // ============================================================
 static void applyJumpBoost(void* heightController) {
     if (!g_menu.isEnabled("jump")) return;
-    // Modify gravity/jump velocity when jump is triggered
+    float mult = g_menu.getSlider("jump");
+
+    if (!heightController) return;
+
+    // Get the CharacterController
+    void* cc = g_il2cpp.readField<void*>(heightController, Offsets::HeightController::_characterController);
+    if (!cc) return;
+
+    // Check if grounded and jumping — read velocity.y
+    typedef void (*CC_get_velocity_t)(void*, Vector3*);
+    static CC_get_velocity_t get_vel = nullptr;
+    if (!get_vel) {
+        get_vel = reinterpret_cast<CC_get_velocity_t>(
+            g_il2cpp.resolve_icall("UnityEngine.CharacterController::get_velocity_Injected(UnityEngine.Vector3&)"));
+    }
+    if (!get_vel) return;
+
+    Vector3 vel;
+    get_vel(cc, &vel);
+
+    // If velocity.y > 0.5 (player is moving up = jumping), boost it
+    if (vel.y > 0.5f && vel.y < 15.0f) {
+        // Apply upward force via CharacterController.Move
+        typedef void (*CC_Move_t)(void*, Vector3*);
+        static CC_Move_t cc_move = nullptr;
+        if (!cc_move) {
+            cc_move = reinterpret_cast<CC_Move_t>(
+                g_il2cpp.resolve_icall("UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)"));
+        }
+        if (cc_move) {
+            float dt = getDeltaTime();
+            Vector3 jumpBoost = {0, vel.y * (mult - 1.0f) * dt, 0};
+            cc_move(cc, &jumpBoost);
+        }
+    }
 }
 
 // ============================================================
@@ -257,7 +315,36 @@ static void applySizeChanger() {
 // ============================================================
 static void applyHitboxExpander() {
     if (!g_menu.isEnabled("hitbox-exp")) return;
-    // This scales the player's local colliders for catching
+    float scale = g_menu.getSlider("hitbox-exp");
+    if (scale <= 1.01f) return;
+
+    auto hm = getHandManagerInstance();
+    if (!hm) return;
+
+    // Scale the grabber colliders on both hands
+    void* grabberL = g_il2cpp.readField<void*>(hm, Offsets::HandManager::GrabberL);
+    void* grabberR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::GrabberR);
+
+    // Get transform of each grabber and scale it
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        // Grabber inherits MonoBehaviour -> Component
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    if (grabberL && isUnityObjectValid(grabberL)) {
+        void* t = get_xform(grabberL);
+        if (t) setLocalScale(t, {scale, scale, scale});
+    }
+    if (grabberR && isUnityObjectValid(grabberR)) {
+        void* t = get_xform(grabberR);
+        if (t) setLocalScale(t, {scale, scale, scale});
+    }
 }
 
 // ============================================================
@@ -287,28 +374,215 @@ static void applyHoopHitbox() {
         void* scoreZone = il2cpp_array_get_ref(arr, i);
         if (!scoreZone || !isUnityObjectValid(scoreZone)) continue;
 
-        // Get the _boxCollider field
-        // Read from the offset in the dump
-        // Then scale its size uniformly
-        // scoreZone._boxCollider.size *= scale
+        // Get the transform of the ScoreZone and scale it
+        typedef void* (*Component_get_transform_t)(void*);
+        static Component_get_transform_t get_xform = nullptr;
+        if (!get_xform) {
+            auto method = g_il2cpp.class_get_method_from_name(
+                g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+            if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+                *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+        }
+        if (!get_xform) break;
+
+        void* t = get_xform(scoreZone);
+        if (t) setLocalScale(t, {scale, scale, scale});
     }
 }
 
 // ============================================================
-//  AUTO AIM
+//  AUTO AIM (hold-to-activate support)
 // ============================================================
-static void applyAutoAim(void* ball, void* hoop) {
+static void* findNearestHoop(Vector3 from) {
+    if (!kScoreZone || !mObject_FindObjectsOfType) return nullptr;
+
+    auto type = g_il2cpp.class_get_type(kScoreZone);
+    if (!type) return nullptr;
+
+    Il2CppObject* exc = nullptr;
+    void* args[] = { type };
+    auto arr = g_il2cpp.runtime_invoke(mObject_FindObjectsOfType, nullptr, args, &exc);
+    if (!arr || exc) return nullptr;
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return nullptr;
+
+    float bestDist = 999999.0f;
+    void* bestHoop = nullptr;
+
+    int count = il2cpp_array_len(arr);
+    for (int i = 0; i < count; i++) {
+        void* zone = il2cpp_array_get_ref(arr, i);
+        if (!zone || !isUnityObjectValid(zone)) continue;
+
+        void* t = get_xform(zone);
+        if (!t) continue;
+
+        Vector3 hoopPos = getPosition(t);
+        float dist = Vector3::Distance(from, hoopPos);
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestHoop = zone;
+        }
+    }
+    return bestHoop;
+}
+
+static Vector3 calcAimVelocity(Vector3 from, Vector3 to, float arc) {
+    Vector3 diff = to - from;
+    float horizDist = std::sqrt(diff.x * diff.x + diff.z * diff.z);
+    float height = diff.y;
+
+    // Arc controls how high the trajectory goes (0-100, default 50)
+    float arcMult = 0.5f + (arc / 100.0f) * 1.5f;
+    float gravity = 9.81f;
+
+    // Calculate launch angle for given arc
+    float vy = std::sqrt(2.0f * gravity * (height + horizDist * arcMult));
+    float timeToTarget = (vy + std::sqrt(vy * vy + 2.0f * gravity * height)) / gravity;
+    if (timeToTarget < 0.1f) timeToTarget = 0.5f;
+
+    float vx = diff.x / timeToTarget;
+    float vz = diff.z / timeToTarget;
+
+    return {vx, vy, vz};
+}
+
+static void applyAutoAim(void* ball, void* ballRigidbody) {
     if (!g_menu.isEnabled("autoaim")) return;
     float smoothness = g_menu.autoAimSmoothness;
     float arc = g_menu.autoAimArc;
 
-    // If smoothness is 0% = auto green (perfect shot every time)
-    // If smoothness is 100% = no assist at all
-
     if (smoothness >= 99.0f) return; // no assist
 
-    // Calculate trajectory from ball to hoop with given arc
-    // This modifies the ball's velocity on release to arc toward the hoop
+    if (!ball || !ballRigidbody) return;
+
+    // Get ball position
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    void* ballTransform = get_xform(ball);
+    if (!ballTransform) return;
+
+    Vector3 ballPos = getPosition(ballTransform);
+
+    // Find nearest hoop
+    void* hoop = findNearestHoop(ballPos);
+    if (!hoop) return;
+
+    void* hoopTransform = get_xform(hoop);
+    if (!hoopTransform) return;
+    Vector3 hoopPos = getPosition(hoopTransform);
+
+    // Calculate perfect trajectory
+    Vector3 aimVel = calcAimVelocity(ballPos, hoopPos, arc);
+
+    // Read current velocity
+    Vector3 currentVel;
+    typedef void (*RB_get_velocity_t)(void*, Vector3*);
+    static RB_get_velocity_t get_vel = nullptr;
+    if (!get_vel) {
+        get_vel = reinterpret_cast<RB_get_velocity_t>(
+            g_il2cpp.resolve_icall("UnityEngine.Rigidbody::get_velocity_Injected(UnityEngine.Vector3&)"));
+    }
+    if (!get_vel) return;
+    get_vel(ballRigidbody, &currentVel);
+
+    // Blend based on smoothness (0% = full aim, 100% = no aim)
+    float blend = 1.0f - (smoothness / 100.0f);
+    Vector3 finalVel;
+    finalVel.x = currentVel.x + (aimVel.x - currentVel.x) * blend;
+    finalVel.y = currentVel.y + (aimVel.y - currentVel.y) * blend;
+    finalVel.z = currentVel.z + (aimVel.z - currentVel.z) * blend;
+
+    // Set velocity
+    typedef void (*RB_set_velocity_t)(void*, Vector3*);
+    static RB_set_velocity_t set_vel = nullptr;
+    if (!set_vel) {
+        set_vel = reinterpret_cast<RB_set_velocity_t>(
+            g_il2cpp.resolve_icall("UnityEngine.Rigidbody::set_velocity_Injected(UnityEngine.Vector3&)"));
+    }
+    if (set_vel) set_vel(ballRigidbody, &finalVel);
+}
+
+// ============================================================
+//  Helper: find all balls
+// ============================================================
+static void findAllBalls(std::vector<void*>& outBalls, std::vector<void*>& outRBs) {
+    outBalls.clear();
+    outRBs.clear();
+    if (!kRigidbody || !mObject_FindObjectsOfType) return;
+
+    // Find all Rigidbodies tagged as balls via BallController
+    // Simpler approach: find all GrabbableSync objects (balls)
+    Il2CppClass* kGrabbableSync = g_il2cpp.findClass("", "GrabbableSync");
+    if (!kGrabbableSync) return;
+
+    auto type = g_il2cpp.class_get_type(kGrabbableSync);
+    if (!type) return;
+
+    Il2CppObject* exc = nullptr;
+    void* args[] = { type };
+    auto arr = g_il2cpp.runtime_invoke(mObject_FindObjectsOfType, nullptr, args, &exc);
+    if (!arr || exc) return;
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+
+    // GetComponent<Rigidbody>
+    typedef void* (*GetComponent_t)(void*, void*);
+    static GetComponent_t getComp = nullptr;
+    if (!getComp) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "GetComponent", 1);
+        if (method) getComp = reinterpret_cast<GetComponent_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+
+    int count = il2cpp_array_len(arr);
+    for (int i = 0; i < count; i++) {
+        void* obj = il2cpp_array_get_ref(arr, i);
+        if (!obj || !isUnityObjectValid(obj)) continue;
+        outBalls.push_back(obj);
+
+        // Try to get rigidbody
+        if (getComp && kRigidbody) {
+            auto rbType = g_il2cpp.class_get_type(kRigidbody);
+            if (rbType) {
+                void* compArgs[] = { rbType };
+                Il2CppObject* compExc = nullptr;
+                auto rb = g_il2cpp.runtime_invoke(
+                    g_il2cpp.class_get_method_from_name(
+                        g_il2cpp.findClass("UnityEngine", "Component"), "GetComponent", 1),
+                    obj, compArgs, &compExc);
+                outRBs.push_back(reinterpret_cast<void*>(rb));
+            } else {
+                outRBs.push_back(nullptr);
+            }
+        } else {
+            outRBs.push_back(nullptr);
+        }
+    }
 }
 
 // ============================================================
@@ -320,47 +594,149 @@ static void applyTpBallGun() {
     auto hm = getHandManagerInstance();
     if (!hm) return;
 
-    // Cast a ray from the right hand pointer
-    void* pointerR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::pointerR);
-    if (!pointerR || !isUnityObjectValid(pointerR)) return;
-
-    // Raycast to find nearest ball
-    // If hit, teleport ball to right hand position
     void* handR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::HandR);
     if (!handR) return;
 
-    // Get hand position
     Vector3 handPos = getPosition(handR);
-    // Find nearest ball and set its position
+    void* pointerR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::pointerR);
+    if (!pointerR || !isUnityObjectValid(pointerR)) return;
+
+    Vector3 pointerFwd = getForward(pointerR);
+
+    // Find nearest ball in pointer direction
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    float bestDot = 0.5f; // minimum dot product to count as "aimed at"
+    int bestIdx = -1;
+
+    for (int i = 0; i < (int)balls.size(); i++) {
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+
+        Vector3 ballPos = getPosition(t);
+        Vector3 toBall = (ballPos - handPos).normalized();
+        float dot = pointerFwd.x * toBall.x + pointerFwd.y * toBall.y + pointerFwd.z * toBall.z;
+
+        if (dot > bestDot) {
+            bestDot = dot;
+            bestIdx = i;
+        }
+    }
+
+    if (bestIdx >= 0) {
+        void* t = get_xform(balls[bestIdx]);
+        if (t) setPosition(t, handPos);
+    }
 }
 
 // ============================================================
 //  FLING BALL GUN
 // ============================================================
+static bool g_flingGunFired = false; // debounce
 static void applyFlingBallGun() {
-    if (!g_menu.isEnabled("fling-gun")) return;
+    if (!g_menu.isEnabled("fling-gun")) { g_flingGunFired = false; return; }
+    if (g_flingGunFired) return; // fire once per enable
+
     float power = g_menu.getSlider("fling-gun");
 
     auto hm = getHandManagerInstance();
     if (!hm) return;
 
-    // Ray from pointer, find ball, apply force in pointer direction
     void* pointerR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::pointerR);
-    if (!pointerR) return;
+    if (!pointerR || !isUnityObjectValid(pointerR)) return;
+    void* handR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::HandR);
+    if (!handR) return;
 
+    Vector3 handPos = getPosition(handR);
     Vector3 fwd = getForward(pointerR);
-    // Apply force = fwd * power to targeted ball's rigidbody
+
+    // Find nearest ball in aim direction
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    float bestDot = 0.5f;
+    int bestIdx = -1;
+
+    for (int i = 0; i < (int)balls.size(); i++) {
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+        Vector3 ballPos = getPosition(t);
+        Vector3 toBall = (ballPos - handPos).normalized();
+        float dot = fwd.x * toBall.x + fwd.y * toBall.y + fwd.z * toBall.z;
+        if (dot > bestDot) { bestDot = dot; bestIdx = i; }
+    }
+
+    if (bestIdx >= 0 && rbs[bestIdx]) {
+        // Apply force via Rigidbody.AddForce
+        typedef void (*RB_AddForce_t)(void*, Vector3*, int);
+        static RB_AddForce_t addForce = nullptr;
+        if (!addForce) {
+            addForce = reinterpret_cast<RB_AddForce_t>(
+                g_il2cpp.resolve_icall("UnityEngine.Rigidbody::AddForce_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)"));
+        }
+        if (addForce) {
+            Vector3 force = fwd * power;
+            addForce(rbs[bestIdx], &force, 1); // ForceMode.Impulse = 1
+            g_flingGunFired = true;
+        }
+    }
 }
 
 // ============================================================
 //  FLING ALL BALLS
 // ============================================================
+static bool g_flingAllFired = false;
 static void applyFlingAllBalls() {
-    if (!g_menu.isEnabled("fling-all")) return;
+    if (!g_menu.isEnabled("fling-all")) { g_flingAllFired = false; return; }
+    if (g_flingAllFired) return;
+
     float power = g_menu.getSlider("fling-all");
 
-    // Find all balls via BallController.Instance.GrabbableBallsNC
-    // Apply upward + random force to each ball's rigidbody
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void (*RB_AddForce_t)(void*, Vector3*, int);
+    static RB_AddForce_t addForce = nullptr;
+    if (!addForce) {
+        addForce = reinterpret_cast<RB_AddForce_t>(
+            g_il2cpp.resolve_icall("UnityEngine.Rigidbody::AddForce_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)"));
+    }
+    if (!addForce) return;
+
+    for (int i = 0; i < (int)rbs.size(); i++) {
+        if (!rbs[i]) continue;
+        // Random-ish direction: upward + spread
+        float angle = (float)i * 0.7f;
+        Vector3 force = {
+            std::cos(angle) * power * 0.5f,
+            power,
+            std::sin(angle) * power * 0.5f
+        };
+        addForce(rbs[i], &force, 1); // Impulse
+    }
+    g_flingAllFired = true;
+    LOGI("Flung %d balls with power %.0f", (int)rbs.size(), power);
 }
 
 // ============================================================
@@ -373,8 +749,51 @@ static void applyOrbitBallsOnMe(float time) {
     if (!headTransform) return;
     Vector3 center = getPosition(headTransform);
 
-    // Get all balls, orbit them around center
-    // Each ball gets position: center + (cos(time + i*offset), sin(time)*0.3, sin(time + i*offset)) * radius
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    float radius = 1.5f;
+    int count = (int)balls.size();
+    if (count == 0) return;
+
+    float angleStep = 6.2832f / (float)count; // 2*PI / count
+
+    for (int i = 0; i < count; i++) {
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+
+        float angle = time * 2.0f + (float)i * angleStep;
+        Vector3 orbitPos = {
+            center.x + std::cos(angle) * radius,
+            center.y + std::sin(time * 1.5f + (float)i) * 0.3f,
+            center.z + std::sin(angle) * radius
+        };
+        setPosition(t, orbitPos);
+
+        // Zero out velocity so ball doesn't fly away
+        if (rbs[i]) {
+            typedef void (*RB_set_velocity_t)(void*, Vector3*);
+            static RB_set_velocity_t set_vel = nullptr;
+            if (!set_vel) {
+                set_vel = reinterpret_cast<RB_set_velocity_t>(
+                    g_il2cpp.resolve_icall("UnityEngine.Rigidbody::set_velocity_Injected(UnityEngine.Vector3&)"));
+            }
+            if (set_vel) {
+                Vector3 zero = {0, 0, 0};
+                set_vel(rbs[i], &zero);
+            }
+        }
+    }
 }
 
 // ============================================================
@@ -382,7 +801,81 @@ static void applyOrbitBallsOnMe(float time) {
 // ============================================================
 static void applyOrbitGun(float time) {
     if (!g_menu.isEnabled("orbit-gun")) return;
-    // Ray from hand, find targeted player, orbit balls around them
+
+    auto hm = getHandManagerInstance();
+    if (!hm) return;
+
+    void* pointerR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::pointerR);
+    if (!pointerR || !isUnityObjectValid(pointerR)) return;
+    void* handR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::HandR);
+    if (!handR) return;
+
+    Vector3 handPos = getPosition(handR);
+    Vector3 fwd = getForward(pointerR);
+
+    // Find the player we're aiming at
+    void* targetPlayer = nullptr;
+    float bestDot = 0.7f;
+
+    for (auto& p : g_menu.players) {
+        if (!p.networkPlayerPtr) continue;
+        // Get player head position (approximate via their data)
+        // For simplicity, orbit around the closest player in aim direction
+        auto getDataMethod = g_il2cpp.class_get_method_from_name(kNCNetworkPlayer, "GetPlayerData", 0);
+        if (!getDataMethod) continue;
+        auto data = g_il2cpp.invoke(getDataMethod, p.networkPlayerPtr);
+        if (!data) continue;
+
+        auto headField = g_il2cpp.class_get_field_from_name(kNCNetworkPlayerData, "HeadTrack");
+        if (!headField) continue;
+        void* headTrack = nullptr;
+        g_il2cpp.field_get_value(reinterpret_cast<Il2CppObject*>(data), headField, &headTrack);
+        if (!headTrack) continue;
+
+        Vector3 playerPos = getPosition(headTrack);
+        Vector3 toPlayer = (playerPos - handPos).normalized();
+        float dot = fwd.x * toPlayer.x + fwd.y * toPlayer.y + fwd.z * toPlayer.z;
+
+        if (dot > bestDot) {
+            bestDot = dot;
+            targetPlayer = headTrack;
+        }
+    }
+
+    if (!targetPlayer) return;
+
+    Vector3 targetPos = getPosition(targetPlayer);
+
+    // Orbit all balls around this player
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    int count = (int)balls.size();
+    if (count == 0) return;
+    float angleStep = 6.2832f / (float)count;
+
+    for (int i = 0; i < count; i++) {
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+
+        float angle = time * 3.0f + (float)i * angleStep;
+        Vector3 orbitPos = {
+            targetPos.x + std::cos(angle) * 1.0f,
+            targetPos.y + std::sin(time * 2.0f + (float)i) * 0.2f + 0.5f,
+            targetPos.z + std::sin(angle) * 1.0f
+        };
+        setPosition(t, orbitPos);
+    }
 }
 
 // ============================================================
@@ -390,17 +883,38 @@ static void applyOrbitGun(float time) {
 // ============================================================
 static void applyFreezeAllBalls() {
     if (!g_menu.isEnabled("freeze-balls")) return;
-    // Find all balls, SetActive(false) on each one
-    // When a new ball spawns, also disable it
+
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    if (!mGameObject_SetActive) return;
+
+    typedef void* (*Component_get_gameObject_t)(void*);
+    static Component_get_gameObject_t get_go = nullptr;
+    if (!get_go) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_gameObject", 0);
+        if (method) get_go = reinterpret_cast<Component_get_gameObject_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_go) return;
+
+    for (int i = 0; i < (int)balls.size(); i++) {
+        void* go = get_go(balls[i]);
+        if (!go) continue;
+
+        // SetActive(false)
+        bool val = false;
+        void* args[] = { &val };
+        Il2CppObject* exc = nullptr;
+        g_il2cpp.runtime_invoke(mGameObject_SetActive, go, args, &exc);
+    }
 }
 
 // ============================================================
 //  UNLOCK ALL / DEV ITEMS
 // ============================================================
-static void applyUnlockAll() {
-    // This hooks into DLIAPManager to make HasItem always return true
-    // Applied via method hook, not per-frame
-}
+// (Handled by hook_HasItem below — no per-frame logic needed)
 
 // ============================================================
 //  POINTS PER SHOT
@@ -550,9 +1064,68 @@ void teleportToPlayer(void* targetPlayer) {
 // ============================================================
 void blindPlayer(void* targetPlayer) {
     if (!targetPlayer) return;
-    // Get target's head position
-    // Spawn/move balls to position directly in front of their eyes
-    LOGI("Blind player activated");
+
+    // Get target head position
+    auto getDataMethod = g_il2cpp.class_get_method_from_name(kNCNetworkPlayer, "GetPlayerData", 0);
+    if (!getDataMethod) return;
+    auto data = g_il2cpp.invoke(getDataMethod, targetPlayer);
+    if (!data) return;
+
+    auto headField = g_il2cpp.class_get_field_from_name(kNCNetworkPlayerData, "HeadTrack");
+    if (!headField) return;
+    void* headTrack = nullptr;
+    g_il2cpp.field_get_value(reinterpret_cast<Il2CppObject*>(data), headField, &headTrack);
+    if (!headTrack) return;
+
+    Vector3 headPos = getPosition(headTrack);
+    Vector3 headFwd = getForward(headTrack);
+
+    // Move balls right in front of their face
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    // Place up to 4 balls in a wall in front of their eyes
+    int placed = 0;
+    for (int i = 0; i < (int)balls.size() && placed < 4; i++) {
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+
+        float offsetX = ((placed % 2) - 0.5f) * 0.15f;
+        float offsetY = ((placed / 2) - 0.5f) * 0.15f;
+
+        Vector3 blindPos = {
+            headPos.x + headFwd.x * 0.2f + offsetX,
+            headPos.y + offsetY,
+            headPos.z + headFwd.z * 0.2f
+        };
+        setPosition(t, blindPos);
+
+        // Zero velocity
+        if (rbs[i]) {
+            typedef void (*RB_set_velocity_t)(void*, Vector3*);
+            static RB_set_velocity_t set_vel = nullptr;
+            if (!set_vel) {
+                set_vel = reinterpret_cast<RB_set_velocity_t>(
+                    g_il2cpp.resolve_icall("UnityEngine.Rigidbody::set_velocity_Injected(UnityEngine.Vector3&)"));
+            }
+            if (set_vel) {
+                Vector3 zero = {0, 0, 0};
+                set_vel(rbs[i], &zero);
+            }
+        }
+        placed++;
+    }
+    LOGI("Blind player: placed %d balls", placed);
 }
 
 // ============================================================
@@ -560,7 +1133,49 @@ void blindPlayer(void* targetPlayer) {
 // ============================================================
 void orbitBallsOnPlayer(void* targetPlayer, float time) {
     if (!targetPlayer) return;
-    // Get target position, orbit all balls around them
+
+    auto getDataMethod = g_il2cpp.class_get_method_from_name(kNCNetworkPlayer, "GetPlayerData", 0);
+    if (!getDataMethod) return;
+    auto data = g_il2cpp.invoke(getDataMethod, targetPlayer);
+    if (!data) return;
+
+    auto headField = g_il2cpp.class_get_field_from_name(kNCNetworkPlayerData, "HeadTrack");
+    if (!headField) return;
+    void* headTrack = nullptr;
+    g_il2cpp.field_get_value(reinterpret_cast<Il2CppObject*>(data), headField, &headTrack);
+    if (!headTrack) return;
+
+    Vector3 center = getPosition(headTrack);
+
+    std::vector<void*> balls, rbs;
+    findAllBalls(balls, rbs);
+
+    typedef void* (*Component_get_transform_t)(void*);
+    static Component_get_transform_t get_xform = nullptr;
+    if (!get_xform) {
+        auto method = g_il2cpp.class_get_method_from_name(
+            g_il2cpp.findClass("UnityEngine", "Component"), "get_transform", 0);
+        if (method) get_xform = reinterpret_cast<Component_get_transform_t>(
+            *reinterpret_cast<void**>(const_cast<Il2CppMethodInfo*>(method)));
+    }
+    if (!get_xform) return;
+
+    int count = (int)balls.size();
+    if (count == 0) return;
+    float angleStep = 6.2832f / (float)count;
+
+    for (int i = 0; i < count; i++) {
+        void* t = get_xform(balls[i]);
+        if (!t) continue;
+
+        float angle = time * 2.5f + (float)i * angleStep;
+        Vector3 orbitPos = {
+            center.x + std::cos(angle) * 1.2f,
+            center.y + std::sin(time * 1.5f + (float)i * 0.5f) * 0.3f,
+            center.z + std::sin(angle) * 1.2f
+        };
+        setPosition(t, orbitPos);
+    }
 }
 
 // ============================================================
