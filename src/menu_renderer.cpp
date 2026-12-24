@@ -368,8 +368,36 @@ static void drawBasketballTab() {
         ImGui::SliderFloat("##smooth", &g_menu.autoAimSmoothness, 0, 100, "%.0f%%");
         ImGui::PopStyleColor();
 
-        // Keybind button
-        ImGui::TextColored(ImVec4(0.4f, 0.4f, 0.4f, 1.0f), "Keybind: Right Trigger");
+        // Keybind selector
+        ImGui::TextColored(ImVec4(0.4f, 0.4f, 0.4f, 1.0f), "Activation");
+        const char* keybindNames[] = {
+            "Always On", "Right Trigger Hold", "Left Trigger Hold",
+            "Right Grip Hold", "Left Grip Hold", "A Button Hold", "X Button Hold"
+        };
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.1f, 0.1f, 0.1f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, accent());
+        if (ImGui::BeginCombo("##keybind", keybindNames[g_menu.autoAimKeybind])) {
+            for (int i = 0; i < 7; i++) {
+                bool selected = (g_menu.autoAimKeybind == i);
+                if (ImGui::Selectable(keybindNames[i], selected)) {
+                    g_menu.autoAimKeybind = i;
+                }
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopStyleColor(2);
+
+        // Show hold status indicator
+        if (g_menu.autoAimKeybind > 0) {
+            ImGui::SameLine();
+            if (g_menu.autoAimHeld) {
+                ImGui::TextColored(ImVec4(0.34f, 0.95f, 0.53f, 1.0f), "ACTIVE");
+            } else {
+                ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f), "HOLD TO AIM");
+            }
+        }
+
         ImGui::Unindent(32);
         ImGui::Spacing();
     }

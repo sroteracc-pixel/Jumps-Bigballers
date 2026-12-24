@@ -1180,8 +1180,101 @@ void orbitBallsOnPlayer(void* targetPlayer, float time) {
 }
 
 // ============================================================
+//  OVR INPUT READER — reads Quest controller buttons
+// ============================================================
+static Il2CppClass* kOVRInput = nullptr;
+static const Il2CppMethodInfo* mOVRInput_Get_Button = nullptr;
+static const Il2CppMethodInfo* mOVRInput_Get_Axis1D = nullptr;
+
+static void initOVRInput() {
+    if (kOVRInput) return;
+    kOVRInput = g_il2cpp.findClass("", "OVRInput");
+    if (!kOVRInput) return;
+
+    // OVRInput.Get(Button, Controller) — returns bool
+    // OVRInput.Get(Axis1D, Controller) — returns float
+    // We iterate methods to find the right overloads
+    void* iter = nullptr;
+    const Il2CppMethodInfo* method;
+    while ((method = g_il2cpp.class_get_methods(kOVRInput, &iter))) {
+        const char* name = g_il2cpp.method_get_name(method);
+        if (!name) continue;
+        int params = g_il2cpp.method_get_param_count(method);
+        if (strcmp(name, "Get") == 0 && params == 2) {
+            // Distinguish by checking which we need — store both candidates
+            if (!mOVRInput_Get_Button) mOVRInput_Get_Button = method;
+            else if (!mOVRInput_Get_Axis1D) mOVRInput_Get_Axis1D = method;
+        }
+    }
+}
+
+// OVRInput.Button enum values (from Meta SDK)
+enum OVRButton : int {
+    OVR_Button_One           = 0x00000001, // A or X
+    OVR_Button_Two           = 0x00000002, // B or Y
+    OVR_Button_PrimaryIndexTrigger  = 0x00002000,
+    OVR_Button_PrimaryHandTrigger   = 0x00004000,
+    OVR_Button_SecondaryIndexTrigger = 0x00000040,
+    OVR_Button_SecondaryHandTrigger  = 0x00000080,
+};
+
+// OVRInput.Controller enum
+enum OVRController : int {
+    OVR_Controller_LTouch = 0x01,
+    OVR_Controller_RTouch = 0x02,
+    OVR_Controller_All    = -1,
+};
+
+static bool isButtonHeld(int keybind) {
+    if (keybind == 0) return true; // always on
+
+    initOVRInput();
+    if (!kOVRInput || !mOVRInput_Get_Button) return true; // fallback to always on
+
+    int button = 0;
+    int controller = OVR_Controller_All;
+
+    switch (keybind) {
+        case 1: // Right trigger hold
+            button = OVR_Button_PrimaryIndexTrigger;
+            controller = OVR_Controller_RTouch;
+            break;
+        case 2: // Left trigger hold
+            button = OVR_Button_PrimaryIndexTrigger;
+            controller = OVR_Controller_LTouch;
+            break;
+        case 3: // Right grip hold
+            button = OVR_Button_PrimaryHandTrigger;
+            controller = OVR_Controller_RTouch;
+            break;
+        case 4: // Left grip hold
+            button = OVR_Button_PrimaryHandTrigger;
+            controller = OVR_Controller_LTouch;
+            break;
+        case 5: // A button hold
+            button = OVR_Button_One;
+            controller = OVR_Controller_RTouch;
+            break;
+        case 6: // X button hold
+            button = OVR_Button_One;
+            controller = OVR_Controller_LTouch;
+            break;
+        default:
+            return true;
+    }
+
+    // Call OVRInput.Get(Button, Controller)
+    void* args[] = { &button, &controller };
+    Il2CppObject* exc = nullptr;
+    auto result = g_il2cpp.runtime_invoke(mOVRInput_Get_Button, nullptr, args, &exc);
+    if (exc) return true; // fallback
+
+    return *reinterpret_cast<bool*>(&result);
+}
+
+// ============================================================
 //  SHOT AIMBOT SYSTEM
-//  Hooks the Grabber release to redirect ball toward hoop
+//  Hooks ball release + hold-to-activate keybind
 // ============================================================
 
 // Track which balls we've already aimed (don't re-aim)
@@ -1192,24 +1285,10 @@ static std::set<void*> g_aimedBalls;
 static void applyShotAimbot(float time) {
     if (!g_menu.isEnabled("autoaim")) return;
 
-    // Check if the hold-to-activate button is set and being held
-    // autoAimKeybind: 0 = always on, 1 = right trigger hold, 2 = left trigger hold, 3 = A button hold
+    // Check hold-to-activate keybind
     int keybind = g_menu.autoAimKeybind;
-    if (keybind > 0) {
-        // Read OVR input state from HandManager
-        auto hm = getHandManagerInstance();
-        if (!hm) return;
-
-        // Check trigger/button state via XR input
-        // GrabberR has an isGrabbing field — when it transitions from true to false, that's a release
-        // For hold-to-aim, we check the grabber state
-        void* grabberR = g_il2cpp.readField<void*>(hm, Offsets::HandManager::GrabberR);
-        void* grabberL = g_il2cpp.readField<void*>(hm, Offsets::HandManager::GrabberL);
-
-        // For keybind 1 (right trigger): only aim when right hand releases
-        // For keybind 2 (left trigger): only aim when left hand releases
-        // This is handled by the release hook below
-    }
+    g_menu.autoAimHeld = isButtonHeld(keybind);
+    if (!g_menu.autoAimHeld) return; // button not held, skip aiming
 
     std::vector<void*> balls, rbs;
     findAllBalls(balls, rbs);

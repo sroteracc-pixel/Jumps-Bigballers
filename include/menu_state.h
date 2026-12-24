@@ -133,7 +133,10 @@ struct MenuState {
     // Auto aim sub-settings
     float autoAimArc = 50.0f;
     float autoAimSmoothness = 0.0f; // 0 = auto green, 100 = no assist
-    int autoAimKeybind = 0; // 0 = right trigger
+    // Keybind: 0 = always on, 1 = right trigger hold, 2 = left trigger hold,
+    //          3 = right grip hold, 4 = left grip hold, 5 = A button hold, 6 = X button hold
+    int autoAimKeybind = 0;
+    bool autoAimHeld = false; // true when the activation button is currently held
 
     // Menu open state
     bool isOpen = false;
